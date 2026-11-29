@@ -1,6 +1,7 @@
 streamlit
 joblib
 altair
+plotly>=5.24
 # Versi di bawah = versi saat model dilatih (dibaca dari models.joblib) dan sudah diuji jalan bersama web.py.
 # models.joblib TIDAK bisa dimuat bila scikit-learn berbeda jauh (mis. 1.9 -> error _RemainderColsList).
 scikit-learn==1.6.1

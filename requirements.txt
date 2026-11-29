@@ -1,0 +1,10 @@
+streamlit
+joblib
+altair
+# Versi di bawah = versi saat model dilatih (dibaca dari models.joblib) dan sudah diuji jalan bersama web.py.
+# models.joblib TIDAK bisa dimuat bila scikit-learn berbeda jauh (mis. 1.9 -> error _RemainderColsList).
+scikit-learn==1.6.1
+xgboost==3.4.1
+catboost==1.2.10
+pandas==2.2.3
+numpy<2.3

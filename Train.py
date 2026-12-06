@@ -24,105 +24,118 @@ from scipy import stats
 from sklearn.model_selection import cross_validate, KFold
 from catboost import CatBoostRegressor
 from sklearn.ensemble import VotingRegressor
+from pandas.api.types import CategoricalDtype
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, TargetEncoder
+from sklearn.impute import SimpleImputer, MissingIndicator
+from sklearn.base import clone
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.dummy import DummyRegressor
+
+
 
 house = pd.read_csv("Data_Harga_Rumah_Surabaya.csv")
 
-"""##PREPROCESSING"""
 
 #Preprocessing
-print("Shape:", house.shape)
-print("\nStatistik target Price:")
-print(house["Price"].describe())
-
-fig, axes = plt.subplots(1, 2, figsize=(12, 4))
-house["Price"].hist(bins=50, ax=axes[0], color="#ffa657")
-axes[0].set_title("Distribusi Harga Rumah (Original)")
-
-np.log1p(house["Price"]).hist(bins=50, ax=axes[1], color="#79c0ff")
-axes[1].set_title("Distribusi Harga Rumah log(Price+1)")
-
-plt.tight_layout()
-plt.show()
-
-plt.figure(figsize=(10, 8))
-num_cols = house.select_dtypes(include="number").columns
-sns.heatmap(house[num_cols].corr(), annot=True, fmt=".1f",
-            cmap="coolwarm", center=0, square=True, linewidths=0.5)
-plt.title("Korelasi Fitur Numerik")
-plt.tight_layout()
-plt.show()
-
-
 house.columns = house.columns.str.strip()
 
-house_clean = house.copy()
+df_clean = house.copy()
 
+for col in ["Price", "Luas Bangunan", "Luas Tanah"]:
+    if df_clean[col].dtype == "object":
+        df_clean[col] = df_clean[col].astype(str).str.replace(r"[^0-9]", "", regex=True)
+    df_clean[col] = pd.to_numeric(df_clean[col], errors="coerce")
 
-house_clean['Price'] = house_clean['Price'].replace('[^0-9]', '', regex=True).astype(float)
-house_clean['Luas Bangunan'] = house_clean['Luas Bangunan'].replace('[^0-9]', '', regex=True).astype(float)
-house_clean['Luas Tanah'] = house_clean['Luas Tanah'].replace('[^0-9]', '', regex=True).astype(float)
+for col in ["Kamar Tidur", "Kamar Mandi", "Jumlah Lantai", "Daya Listrik"]:
+    df_clean[col] = pd.to_numeric(df_clean[col], errors="coerce")
 
-for col in ['Kamar Tidur', 'Kamar Mandi', 'Daya Listrik']:
-    house_clean[col] = pd.to_numeric(house_clean[col], errors='coerce')
+# Kolom teks: samakan penulisan
+for col in df_clean.select_dtypes(include="object").columns:
+    df_clean[col] = df_clean[col].str.strip()
 
+# ---------- 2. Duplikat & baris wajib ----------
+n0 = len(df_clean)
+df_clean = df_clean.drop_duplicates()
+print(f"Duplikat dihapus      : {n0 - len(df_clean)}")
 
-mean_daya = house_clean['Daya Listrik'].mean()
-house_clean['Daya Listrik'] = house_clean['Daya Listrik'].fillna(mean_daya)
-print(f"Mean Daya Listrik: {mean_daya:.2f}")
+n0 = len(df_clean)
+df_clean = df_clean.dropna(subset=["Price", "Luas Bangunan", "Luas Tanah",
+                                   "Kamar Tidur", "Kamar Mandi"])
+print(f"Baris wajib kosong    : {n0 - len(df_clean)}")
 
-house_clean = house_clean.dropna(subset=['Price', 'Luas Bangunan', 'Luas Tanah', 'Kamar Tidur', 'Kamar Mandi'])
+# Kondisi Perabotan banyak kosong -> dibuang (sama seperti sebelumnya)
+df_clean = df_clean.drop(columns=["Kondisi Perabotan"])
 
+# ---------- 3. Buang data TIDAK LOGIS (aturan domain, bukan statistik) ----------
+# Luas bangunan > 2x (luas tanah x jumlah lantai) hampir pasti salah input.
+# Jika jumlah lantai kosong, pakai batas lantai maksimum (4) agar tidak salah buang.
+lantai = df_clean["Jumlah Lantai"].fillna(df_clean["Jumlah Lantai"].max())
+tidak_logis = df_clean["Luas Bangunan"] > 2 * df_clean["Luas Tanah"] * lantai
+print(f"Luas bangunan tak logis: {tidak_logis.sum()}")
+df_clean = df_clean[~tidak_logis]
 
-house_clean['Rasio_Bangunan_Tanah'] = house_clean['Luas Bangunan'] / house_clean['Luas Tanah']
+# ---------- 4. Split dulu (sebelum hitung statistik apa pun) ----------
+X = df_clean.drop(columns=["Price"])
+y = np.log1p(df_clean["Price"])
 
-removed_column = house_clean.pop('Price')
-house_clean['Price'] = removed_column
-
-missing = (
-    house.isnull()
-      .sum()
-      .sort_values(ascending=False)
-      .reset_index()
-)
-
-missing.columns = ["Kolom","Missing"]
-
-missing.head(15)
-
-plt.figure(figsize=(12,6))
-
-sns.barplot(
-    data=missing[missing["Missing"]>0],
-    x="Missing",
-    y="Kolom"
-)
-
-plt.title("Jumlah Missing Value")
-plt.show()
-
-X = house_clean.iloc[:,:-1]
-y = np.log1p(house_clean["Price"])
-
-X = X.drop(columns=['Kondisi Perabotan'])
-
-# Fitur: semua kolom (17 fitur) kecuali Kondisi Perabotan
-
-cat_cols = X.select_dtypes(include=['object']).columns.tolist()
-for col in cat_cols:
-    X[col] = X[col].astype('category')
 
 X_temp, X_test, y_temp, y_test = train_test_split(X, y, test_size=0.1, random_state=42)
 X_train, X_val, y_train, y_val = train_test_split(X_temp, y_temp, test_size=0.2, random_state=42)
 
-X_cat_train = X_train.copy()
-X_cat_val = X_val.copy()
-X_cat_test = X_test.copy()
+# ---------- 5. Outlier: statistik dari TRAIN saja ----------
+# 5a. Trimming harga per m2 tanah yang ekstrem - HANYA pada train
+harga_m2 = np.expm1(y_train) / X_train["Luas Tanah"]
+lo_m2, hi_m2 = harga_m2.quantile([0.001, 0.999])
+keep = harga_m2.between(lo_m2, hi_m2)
+print(f"Train: {(~keep).sum()} baris harga/m2 ekstrem dibuang "
+      f"(batas {lo_m2:,.0f} - {hi_m2:,.0f} Rp/m2)")
+X_train, y_train = X_train[keep], y_train[keep]
 
-for df in [X_cat_train, X_cat_val, X_cat_test]:
+# 5b. Winsorizing fitur luas (batas dari train, diterapkan ke semua set)
+batas_clip = {}
+for col in ["Luas Tanah", "Luas Bangunan"]:
+    batas_clip[col] = X_train[col].quantile([0.01, 0.99]).tolist()
+    lo, hi = batas_clip[col]
+    for d in (X_train, X_val, X_test):
+        d[col] = d[col].clip(lo, hi)
+print("Batas clip (train):", {k: [round(v) for v in b] for k, b in batas_clip.items()})
+
+# 5c. Imputasi Daya Listrik dengan MEDIAN train + penanda missing
+median_daya = X_train["Daya Listrik"].median()
+for d in (X_train, X_val, X_test):
+    d["Daya_hilang"] = d["Daya Listrik"].isna().astype(int)
+    d["Daya Listrik"] = d["Daya Listrik"].fillna(median_daya)
+print(f"Median Daya Listrik (train): {median_daya:.0f}")
+
+# ---------- 6. Fitur turunan (setelah clip) ----------
+for d in (X_train, X_val, X_test):
+    d["Rasio_Bangunan_Tanah"] = d["Luas Bangunan"] / d["Luas Tanah"]
+
+
+
+cat_cols = X_train.select_dtypes(include="object").columns.tolist()
+for col in cat_cols:
+    tipe = CategoricalDtype(categories=sorted(X_train[col].dropna().unique()))
+    for d in (X_train, X_val, X_test):
+        d[col] = d[col].astype(tipe)
+
+# Salinan khusus CatBoost: kategori sebagai string, NaN -> 'Missing'
+X_cat_train, X_cat_val, X_cat_test = X_train.copy(), X_val.copy(), X_test.copy()
+for d in (X_cat_train, X_cat_val, X_cat_test):
     for col in cat_cols:
-        df[col] = df[col].astype('object').fillna('Missing')
+        d[col] = d[col].astype("object").fillna("Missing")
 
-print(f"Train: {X_train.shape[0]} | Val: {X_val.shape[0]} | Test: {X_test.shape[0]}")
+# Gabungan untuk kompatibilitas sel lain (X.columns, X['Sumber Air'], dst.)
+X = pd.concat([X_train, X_val, X_test]).sort_index()
+
+print(f"\nTrain: {X_train.shape[0]} | Val: {X_val.shape[0]} | Test: {X_test.shape[0]}")
+print(f"Jumlah fitur: {X_train.shape[1]}")
+print("NaN numerik tersisa :", X_train.select_dtypes('number').isna().sum()[lambda s: s > 0].to_dict())
+
+# y_test tetap dalam skala LOG. Jangan ditimpa; untuk rupiah buat variabel baru:
+y_test_log = y_test.copy()
+y_test_idr = np.expm1(y_test_log)
 
 X_train['Kecamatan'].dtype
 
@@ -174,11 +187,6 @@ Ensemble_pred = (XGBoost_pred + CatBoost_pred) / 2
 print(f"XGBoost RMSE Score Gap : {((xgb_crossval['test_score'].mean()*-1)-(xgb_crossval['train_score'].mean()*-1)):.4f}")
 print(f"CatBoost RMSE Score Gap: {((catb_crossval['test_score'].mean()*-1)-(catb_crossval['train_score'].mean()*-1)):.4f}")
 
-#Random Forest
-from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import OneHotEncoder, TargetEncoder
-from sklearn.impute import SimpleImputer, MissingIndicator
-
 # Salinan data khusus Random Forest: kolom bertipe category diubah ke object supaya bisa diisi & di-encode
 X_rf_train = X_train.astype({c: 'object' for c in X_train.select_dtypes('category').columns})
 X_rf_test = X_test.astype({c: 'object' for c in X_test.select_dtypes('category').columns})
@@ -223,7 +231,6 @@ RandomForest_train_pred = rf.predict(X_rf_train)
 RandomForest_pred = rf.predict(X_rf_test)
 
 #Cek: dimana Random Forest ngisi data kosong & hasil encoding Kecamatan
-from sklearn.base import clone
 
 prep = rf.named_steps['prep']
 kolom = {nama: cols for nama, _, cols in prep.transformers_}      # nama blok -> daftar kolomnya
@@ -273,21 +280,70 @@ print(pd.DataFrame({'Kecamatan': X_rf_train['Kecamatan'].values, 'OOF': oof, 'se
 
 """##EVALUASI"""
 
-#Evaluasi
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-import numpy as np
+preds_log = {
+    "Random Forest":       np.asarray(RandomForest_pred, dtype=float),
+    "XGBoost":             np.asarray(XGBoost_pred, dtype=float),
+    "CatBoost":            np.asarray(CatBoost_pred, dtype=float),
+}
+preds_log["Ensemble (XGB+Cat)"] = (preds_log["XGBoost"] + preds_log["CatBoost"]) / 2
 
-#Random Forest
-rf_mae_log = mean_absolute_error(y_test, RandomForest_pred)
-rf_rmse_log = np.sqrt(mean_squared_error(y_test, RandomForest_pred))
-rf_r2_log = r2_score(y_test, RandomForest_pred)
+dummy = DummyRegressor(strategy="median").fit(X_train, y_train)
+preds_log["Baseline"] = dummy.predict(X_test)
 
-print("Random Forest (Log)")
-print(f"MAE: {rf_mae_log:.4f}")
-print(f"RMSE: {rf_rmse_log:.4f}")
-print(f"R2 Score: {rf_r2_log:.4f}\n")
 
-# Importance: kolom one-hot & penanda digabung kembali ke fitur aslinya
+for nama, p in preds_log.items():
+    assert abs(np.median(p) - np.median(y_test_log)) < 3, (
+        f"{nama}: prediksi tampak BUKAN skala log (median {np.median(p):.2f} vs target "
+        f"{np.median(y_test_log):.2f}). Cek apakah ada expm1 yang terlanjur dijalankan.")
+
+# ---------- 3. Satu fungsi metrik untuk semua model ----------
+def metrik(p_log):
+    p_idr = np.expm1(p_log)
+    ape = np.abs(p_idr - y_test_idr) / y_test_idr
+    return {
+        "RMSE_log": np.sqrt(mean_squared_error(y_test_log, p_log)),
+        "MAE_log":  mean_absolute_error(y_test_log, p_log),
+        "R2_log":   r2_score(y_test_log, p_log),
+        "MAE_Rp_juta":  mean_absolute_error(y_test_idr, p_idr) / 1e6,
+        "RMSE_Rp_juta": np.sqrt(mean_squared_error(y_test_idr, p_idr)) / 1e6,
+        "R2_Rp":    r2_score(y_test_idr, p_idr),
+    }
+
+perbandingan = pd.DataFrame({n: metrik(p) for n, p in preds_log.items()}).T
+perbandingan = perbandingan.sort_values("RMSE_log").round(4)
+pd.set_option("display.width", 250)
+pd.set_option("display.max_columns", None)
+print("PERBANDINGAN MODEL (data test)")
+print("Kolom *_log = skala log (utama, sesuai fungsi loss training); *_Rp = rupiah (juta)\n")
+print(perbandingan)
+
+# ---------- 4. Actual vs Predicted (skala log) + penanda outlier residual ----------
+model_plot = ["Random Forest", "XGBoost", "CatBoost", "Ensemble (XGB+Cat)"]
+fig, axes = plt.subplots(2, 2, figsize=(13, 10))
+for ax, nama in zip(axes.ravel(), model_plot):
+    p = preds_log[nama]
+    resid = y_test_log - p                       # residual dalam skala LOG
+    q1, q3 = np.percentile(resid, [25, 75])
+    iqr = q3 - q1
+    lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    is_out = (resid < lo) | (resid > hi)
+    ax.scatter(y_test_log[~is_out], p[~is_out], alpha=0.4, color="orange", label="Normal")
+    ax.scatter(y_test_log[is_out], p[is_out], alpha=0.8, color="red", label="Outlier residual")
+    lim = [y_test_log.min(), y_test_log.max()]
+    ax.plot(lim, lim, color="black")
+    ax.set_title(f"{nama}\n{is_out.sum()}/{len(resid)} outlier ({is_out.mean()*100:.1f}%), "
+                 f"batas residual {lo:.2f} s/d {hi:.2f}")
+    ax.set_xlabel("Aktual (log)")
+    ax.set_ylabel("Prediksi (log)")
+    ax.legend()
+plt.tight_layout()
+plt.show()
+
+
+
+# ---------- 5. Feature importance (tetap seperti notebook asli) ----------
+xgb_imp = pd.Series(xgb.named_steps["model"].feature_importances_, index=X_train.columns)
+cat_imp = pd.Series(catb.named_steps["model"].feature_importances_, index=X_train.columns)
 rf_names = rf.named_steps['prep'].get_feature_names_out()
 rf_imp_all = pd.Series(rf.named_steps['model'].feature_importances_, index=rf_names)
 rf_importance_series = pd.Series({
@@ -295,181 +351,10 @@ rf_importance_series = pd.Series({
     for c in X.columns
 })
 
-print(f"Random Forest (Importance): \n{rf_importance_series}\n")
-
-rf_importance_series.sort_values().plot(kind='barh')
-plt.show()
-
-#Visualisasi
-plt.title('Actual vs Predicted (Random Forest Model)', fontsize=14, fontweight='bold', pad=15)
-plt.scatter(y_test, RandomForest_pred, color='orange')
-plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], color='black')
-plt.xlabel('Actual')
-plt.ylabel('Predicted')
-plt.show()
-
-#XGBoost
-xgb_mae_log = mean_absolute_error(y_test, XGBoost_pred)
-xgb_rmse_log = np.sqrt(mean_squared_error(y_test, XGBoost_pred))
-xgb_r2_log = r2_score(y_test, XGBoost_pred)
-
-print("XGBoost (Log)")
-print(f"MAE: {xgb_mae_log:.4f}")
-print(f"RMSE: {xgb_rmse_log:.4f}")
-print(f"R2 Score: {xgb_r2_log:.4f}\n")
-
-
-xgb_importances = xgb.named_steps['model'].feature_importances_
-
-xgb_importance_series = pd.Series(xgb_importances, index=X.columns)
-
-print(f"XGBoost (Importance): \n{xgb_importance_series}\n")
-
-xgb_importance_series.sort_values().plot(kind='barh')
-plt.show()
-
-#Visualisasi
-plt.title('Actual vs Predicted (XGBoost Model)', fontsize=14, fontweight='bold', pad=15)
-plt.scatter(y_test, XGBoost_pred, color='orange')
-plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], color='black')
-plt.xlabel('Actual')
-plt.ylabel('Predicted')
-plt.show()
-
-#CatBoost
-cat_mae_log = mean_absolute_error(y_test, CatBoost_pred)
-cat_rmse_log = np.sqrt(mean_squared_error(y_test, CatBoost_pred))
-cat_r2_log = r2_score(y_test, CatBoost_pred)
-
-print("CatBoost (Log)")
-print(f"MAE: {cat_mae_log:.4f}")
-print(f"RMSE: {cat_rmse_log:.4f}")
-print(f"R2 Score: {cat_r2_log:.4f}\n")
-
-cat_importances = catb.named_steps['model'].feature_importances_
-
-cat_importance_series = pd.Series(cat_importances, index=X.columns)
-
-print(f"CatBoost (Importance): \n{cat_importance_series}\n")
-
-cat_importance_series.sort_values().plot(kind='barh')
-plt.show()
-
-#Visualisasi
-plt.title('Actual vs Predicted (CatBoost Model)', fontsize=14, fontweight='bold', pad=15)
-plt.scatter(y_test, CatBoost_pred, color='orange')
-plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], color='black')
-plt.xlabel('Actual')
-plt.ylabel('Predicted')
-plt.show()
-
-#Ensemble Model (XGBoost + CatBoost)
-ensmbl_mae_log = mean_absolute_error(y_test, Ensemble_pred)
-ensmbl_rmse_log = np.sqrt(mean_squared_error(y_test, Ensemble_pred))
-ensmbl_r2_log = r2_score(y_test, Ensemble_pred)
-
-print("Ensemble (Log)")
-print(f"MAE: {ensmbl_mae_log:.4f}")
-print(f"RMSE: {ensmbl_rmse_log:.4f}")
-print(f"R2 Score: {ensmbl_r2_log:.4f}\n")
-
-#Visualisasi
-plt.title('Actual vs Predicted (Ensemble Model)', fontsize=14, fontweight='bold', pad=15)
-plt.scatter(y_test, Ensemble_pred, color='orange')
-plt.plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], color='black')
-plt.xlabel('Actual')
-plt.ylabel('Predicted')
-plt.show()
-
-#Perbandingan semua model (data test, skala log)
-perbandingan = pd.DataFrame({
-    'MAE':  [rf_mae_log, xgb_mae_log, cat_mae_log, ensmbl_mae_log],
-    'RMSE': [rf_rmse_log, xgb_rmse_log, cat_rmse_log, ensmbl_rmse_log],
-    'R2':   [rf_r2_log, xgb_r2_log, cat_r2_log, ensmbl_r2_log],
-}, index=['Random Forest', 'XGBoost', 'CatBoost', 'Ensemble (XGB+Cat)']).round(4)
-print(perbandingan)
-
-import numpy as np
-import matplotlib.pyplot as plt
-
-#XGBoost
-y_true = np.asarray(y_test)
-y_hat = np.asarray(XGBoost_pred)
-resid = y_true - y_hat
-
-q1, q3 = np.percentile(resid, [25, 75])
-iqr = q3 - q1
-lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-is_out = (resid < lo) | (resid > hi)
-
-print("XGBoost")
-print(f"Outliers: {is_out.sum()} of {len(resid)} ({is_out.mean()*100:.1f}%)")
-print(f"Residual fences: {lo:.3f} to {hi:.3f}")
-
-fig, ax = plt.subplots(1, 1, figsize=(14, 5))
-
-ax.scatter(y_true[~is_out], y_hat[~is_out], alpha=0.4, color='orange', label='Normal')
-ax.scatter(y_true[is_out], y_hat[is_out], alpha=0.8, color='red', label='Outlier')
-ax.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], color='black')
-ax.set_title('Actual vs Predicted (log)')
-ax.set_xlabel('Actual'); ax.set_ylabel('Predicted'); ax.legend()
-
-plt.tight_layout()
-plt.show()
-
-#CatBoost
-import numpy as np
-import matplotlib.pyplot as plt
-
-y_true = np.asarray(y_test)
-y_hat = np.asarray(CatBoost_pred)
-resid = y_true - y_hat
-
-q1, q3 = np.percentile(resid, [25, 75])
-iqr = q3 - q1
-lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-is_out = (resid < lo) | (resid > hi)
-
-print("CatBoost")
-print(f"Outliers: {is_out.sum()} of {len(resid)} ({is_out.mean()*100:.1f}%)")
-print(f"Residual fences: {lo:.3f} to {hi:.3f}")
-
-fig, ax = plt.subplots(1, 1, figsize=(14, 5))
-
-ax.scatter(y_true[~is_out], y_hat[~is_out], alpha=0.4, color='orange', label='Normal')
-ax.scatter(y_true[is_out], y_hat[is_out], alpha=0.8, color='red', label='Outlier')
-ax.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], color='black')
-ax.set_title('Actual vs Predicted (log)')
-ax.set_xlabel('Actual'); ax.set_ylabel('Predicted'); ax.legend()
-
-plt.tight_layout()
-plt.show()
-
-#Ensemble
-import numpy as np
-import matplotlib.pyplot as plt
-
-y_true = np.asarray(y_test)
-y_hat = np.asarray(Ensemble_pred)
-resid = y_true - y_hat
-
-q1, q3 = np.percentile(resid, [25, 75])
-iqr = q3 - q1
-lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-is_out = (resid < lo) | (resid > hi)
-
-print("Ensemble Model")
-print(f"Outliers: {is_out.sum()} of {len(resid)} ({is_out.mean()*100:.1f}%)")
-print(f"Residual fences: {lo:.3f} to {hi:.3f}")
-
-fig, ax = plt.subplots(1, 1, figsize=(14, 5))
-
-ax.scatter(y_true[~is_out], y_hat[~is_out], alpha=0.4, color='orange', label='Normal')
-ax.scatter(y_true[is_out], y_hat[is_out], alpha=0.8, color='red', label='Outlier')
-ax.plot([y_true.min(), y_true.max()], [y_true.min(), y_true.max()], color='black')
-ax.set_title('Actual vs Predicted (log)')
-ax.set_xlabel('Actual'); ax.set_ylabel('Predicted'); ax.legend()
-
+fig, ax = plt.subplots(1, 3, figsize=(18, 6))
+xgb_imp.sort_values().plot(kind="barh", ax=ax[0], title="XGBoost importance")
+cat_imp.sort_values().plot(kind="barh", ax=ax[1], title="CatBoost importance")
+rf_importance_series.sort_values().plot(kind='barh', title="Random Forest importance")
 plt.tight_layout()
 plt.show()
 

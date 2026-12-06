@@ -34,7 +34,7 @@ GEOJSON_PATH = BASE / "data" / "surabaya_kecamatan.geojson"
 # ----------------------------------------------------------------------------- konstanta
 FITUR = ["Kecamatan", "Kamar Tidur", "Kamar Mandi", "Luas Tanah", "Luas Bangunan", "Sertifikat", "Daya Listrik",
          "Ruang Makan", "Ruang Tamu", "Jumlah Lantai", "Hadap", "Terjangkau Internet", "Lebar Jalan", "Sumber Air",
-         "Hook", "Kondisi Properti", "Rasio_Bangunan_Tanah"]
+         "Hook", "Kondisi Properti", "Daya_hilang", "Rasio_Bangunan_Tanah"]
 KOLOM_TEKS = ["Kecamatan", "Sertifikat", "Ruang Makan", "Ruang Tamu", "Hadap", "Terjangkau Internet", "Lebar Jalan",
               "Sumber Air", "Hook", "Kondisi Properti"]
 NA = "(tidak diketahui)"
@@ -79,7 +79,7 @@ def _baca_csv():
 
 @st.cache_data(show_spinner="Membaca data ...")
 def data_bersih():
-    """Preprocessing identik dengan Train.py. Return (X 17 fitur, y = log1p(harga), harga asli) atau None bila CSV tidak ada."""
+    """Preprocessing identik dengan Train.py. Return (X 18 fitur, y = log1p(harga), harga asli) atau None bila CSV tidak ada."""
     df = _baca_csv()
     if df is None:
         return None
@@ -89,6 +89,7 @@ def data_bersih():
             h[c] = h[c].replace("[^0-9]", "", regex=True).astype(float)
         for c in ["Kamar Tidur", "Kamar Mandi", "Daya Listrik"]:
             h[c] = pd.to_numeric(h[c], errors="coerce")
+        h["Daya_hilang"] = h["Daya Listrik"].isna().astype(int)
         h["Daya Listrik"] = h["Daya Listrik"].fillna(h["Daya Listrik"].mean())
         h = h.dropna(subset=["Price", "Luas Bangunan", "Luas Tanah", "Kamar Tidur", "Kamar Mandi"])
         h["Rasio_Bangunan_Tanah"] = h["Luas Bangunan"] / h["Luas Tanah"]
@@ -207,6 +208,7 @@ def rp_penuh(v: float) -> str:
 
 def bangun_input(v: dict) -> pd.DataFrame:
     baris = {c: v.get(c, np.nan) for c in FITUR if c != "Rasio_Bangunan_Tanah"}
+    baris["Daya_hilang"] = 0
     baris["Rasio_Bangunan_Tanah"] = v["Luas Bangunan"] / v["Luas Tanah"]
     return pd.DataFrame([baris], columns=FITUR)
 
@@ -613,7 +615,7 @@ dan ensemble XGBoost–CatBoost, dengan evaluasi MAE, RMSE, dan R². Pada tab Pr
 4. Gunakan tab **Peta Harga**, **Performa Model**, dan **Eksplorasi Data** untuk memahami sebaran harga dan kualitas model.
 
 **Data.** Surabaya Housing Dataset (Kaggle, hanselds): 8.980 baris dan 18 kolom dari 27 kecamatan. Target adalah harga (`Price`) yang dilatih pada skala log(1 + harga).
-Kolom *Kondisi Perabotan* tidak dipakai; ditambahkan fitur *Rasio Bangunan/Tanah*, sehingga model memakai 17 fitur.
+Kolom *Kondisi Perabotan* tidak dipakai; ditambahkan fitur *Daya_hilang* dan *Rasio Bangunan/Tanah*, sehingga model memakai 18 fitur.
 
 **Model.** Random Forest (300 pohon, kedalaman maksimum 5; imputasi, one-hot, dan target encoding out-of-fold di dalam pipeline), XGBoost dan CatBoost
 (2000 iterasi maksimum dengan early stopping), serta ensemble rata-rata XGBoost dan CatBoost. Pembagian data: 6.465 latih, 1.617 validasi, 898 uji.

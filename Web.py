@@ -1,13 +1,15 @@
 """Harga Rumah Surabaya - aplikasi web Kelompok 7 (Streamlit).
 
-Jalankan lokal :  streamlit run web.py
+Jalankan lokal :  streamlit run Web.py
 Berkas di folder repo:
     models.joblib                      dict {"xgb": Pipeline, "catb": Pipeline, "rf": Pipeline} hasil Train.py
-    Data_Harga_Rumah_Surabaya.csv      data asli: kategori form, evaluasi, statistik kecamatan
+    Data_Harga_Rumah_Surabaya.csv      data asli: preprocessing ulang (identik Train.py) untuk input, evaluasi, statistik kecamatan
     data/surabaya_kecamatan.geojson    batas kecamatan untuk peta
-Prediksi memakai dua pilihan model (XGBoost atau CatBoost). Semua angka evaluasi (MAE/RMSE/R2 uji, feature importance) DIHITUNG
-LANGSUNG dari models.joblib + CSV dengan preprocessing dan split yang sama dengan Train.py (random_state=42).
-Satu-satunya angka tetap adalah validasi silang (CV): butuh pelatihan ulang sehingga tidak bisa dibaca dari model.
+    xgb_/rf_/catb_learning_curve.png   kurva pembelajaran hasil Train.py
+Preprocessing di web.py DIREPLIKASI dari Train.py (hapus duplikat, buang data tak logis, trimming harga/m2, winsorizing luas,
+imputasi median Daya Listrik + penanda, fitur rasio) dengan random_state=42, sehingga batas clip/median/split sama persis.
+Semua angka evaluasi (MAE/RMSE/R2 uji, baseline, feature importance) DIHITUNG LANGSUNG dari models.joblib.
+Satu-satunya angka tetap adalah validasi silang (CV): butuh pelatihan ulang, jadi disalin dari keluaran Train.py.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from pandas.api.types import is_numeric_dtype
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 
@@ -34,7 +37,7 @@ GEOJSON_PATH = BASE / "data" / "surabaya_kecamatan.geojson"
 # ----------------------------------------------------------------------------- konstanta
 FITUR = ["Kecamatan", "Kamar Tidur", "Kamar Mandi", "Luas Tanah", "Luas Bangunan", "Sertifikat", "Daya Listrik",
          "Ruang Makan", "Ruang Tamu", "Jumlah Lantai", "Hadap", "Terjangkau Internet", "Lebar Jalan", "Sumber Air",
-         "Hook", "Kondisi Properti", "Rasio_Bangunan_Tanah"]
+         "Hook", "Kondisi Properti", "Daya_hilang", "Rasio_Bangunan_Tanah"]      # urutan sama dengan saat training
 KOLOM_TEKS = ["Kecamatan", "Sertifikat", "Ruang Makan", "Ruang Tamu", "Hadap", "Terjangkau Internet", "Lebar Jalan",
               "Sumber Air", "Hook", "Kondisi Properti"]
 NA = "(tidak diketahui)"
@@ -42,29 +45,15 @@ MODE_DEFAULT = {"Sertifikat": "SHM - Sertifikat Hak Milik", "Ruang Makan": "Tida
                 "Terjangkau Internet": "Ya", "Lebar Jalan": "2 Mobil", "Sumber Air": "PAM atau PDAM", "Hook": "Tidak",
                 "Kondisi Properti": "Bagus"}                      # kategori terbanyak pada data
 
+BASELINE = "Baseline (median harga latih)"
 NAMA_MODEL = ["Random Forest", "XGBoost", "CatBoost", "Ensemble (XGBoost + CatBoost)"]
 KUNCI_MODEL = {"Random Forest": "rf", "XGBoost": "xgb", "CatBoost": "catb"}
+ENSEMBLE = NAMA_MODEL[3]                                                 # rata-rata prediksi log XGBoost dan CatBoost
 
-# Validasi silang 5-fold pada data latih (RMSE skala log) - dihitung dengan kode Cross-val di Train.py
+# Validasi silang 5-fold pada data latih (RMSE skala log) - keluaran blok Cross-val di Train.py
 CV = pd.DataFrame({"Model": ["Random Forest", "XGBoost", "CatBoost"],
-                   "RMSE latih": [0.3618, 0.2772, 0.3015], "RMSE validasi silang": [0.3764, 0.3431, 0.3455]}).set_index("Model")
+                   "RMSE latih": [0.2050, 0.2879, 0.3067], "RMSE validasi silang": [0.3509, 0.3493, 0.3537]}).set_index("Model")
 CV["Selisih (gap)"] = CV["RMSE validasi silang"] - CV["RMSE latih"]
-
-# Contoh nyata: baris-baris dataset (nomor baris = indeks pada CSV; Daya Listrik kosong diisi rata-rata seperti di Train.py)
-CONTOH = {"(isi manual)": None,
-          "Contoh 1 - Rungkut, 2 kamar tidur (baris 832)": {"Baris": 832, "Kecamatan": "Rungkut", "Kamar Tidur": 2, "Kamar Mandi": 2, "Luas Tanah": 91.0, "Luas Bangunan": 63.0,
-                                                           "Sertifikat": "SHM - Sertifikat Hak Milik", "Daya Listrik": 2200, "Ruang Makan": "Ya", "Ruang Tamu": "Ya",
-                                                           "Lantai_tahu": True, "Jumlah Lantai": 1, "Hadap": "Utara", "Terjangkau Internet": "Ya", "Lebar Jalan": "2 Mobil",
-                                                           "Sumber Air": "PAM atau PDAM", "Hook": "Tidak", "Kondisi Properti": "Bagus"},
-          "Contoh 2 - Sukolilo, 2 lantai, baru (baris 5919)": {"Baris": 5919, "Kecamatan": "Sukolilo", "Kamar Tidur": 4, "Kamar Mandi": 3, "Luas Tanah": 136.0, "Luas Bangunan": 200.0,
-                                                              "Sertifikat": "SHM - Sertifikat Hak Milik", "Daya Listrik": 3500, "Ruang Makan": "Tidak", "Ruang Tamu": "Tidak",
-                                                              "Lantai_tahu": True, "Jumlah Lantai": 2, "Hadap": "Utara", "Terjangkau Internet": "Ya", "Lebar Jalan": "2 Mobil",
-                                                              "Sumber Air": "PAM atau PDAM", "Hook": "Tidak", "Kondisi Properti": "Baru"},
-          "Contoh 3 - Sukolilo, data tidak lengkap (baris 3829)": {"Baris": 3829, "Kecamatan": "Sukolilo", "Kamar Tidur": 3, "Kamar Mandi": 3, "Luas Tanah": 135.0, "Luas Bangunan": 180.0,
-                                                                  "Sertifikat": "SHM - Sertifikat Hak Milik", "Daya Listrik": 2981, "Ruang Makan": NA, "Ruang Tamu": "Tidak",
-                                                                  "Lantai_tahu": True, "Jumlah Lantai": 1, "Hadap": NA, "Terjangkau Internet": "Tidak", "Lebar Jalan": NA,
-                                                                  "Sumber Air": NA, "Hook": "Tidak", "Kondisi Properti": "Bagus"}}
-
 
 def _baca_csv():
     if not CSV_PATH.exists():
@@ -77,24 +66,71 @@ def _baca_csv():
         return None
 
 
-@st.cache_data(show_spinner="Membaca data ...")
-def data_bersih():
-    """Preprocessing identik dengan Train.py. Return (X 17 fitur, y = log1p(harga), harga asli) atau None bila CSV tidak ada."""
+def siapkan_data(df: pd.DataFrame) -> dict:
+    """Replika preprocessing Train.py (urutan langkah sama, random_state=42)."""
+    h = df.copy()
+    h.columns = h.columns.str.strip()
+    for c in ["Price", "Luas Bangunan", "Luas Tanah"]:
+        if not is_numeric_dtype(h[c]):
+            h[c] = h[c].astype(str).str.replace(r"[^0-9]", "", regex=True)
+        h[c] = pd.to_numeric(h[c], errors="coerce")
+    for c in ["Kamar Tidur", "Kamar Mandi", "Jumlah Lantai", "Daya Listrik"]:
+        h[c] = pd.to_numeric(h[c], errors="coerce")
+    for c in h.columns:
+        if not is_numeric_dtype(h[c]):
+            h[c] = h[c].str.strip()
+    n_awal = len(h)
+    h = h.drop_duplicates()
+    n_dup = n_awal - len(h)
+    h = h.dropna(subset=["Price", "Luas Bangunan", "Luas Tanah", "Kamar Tidur", "Kamar Mandi"])
+    h = h.drop(columns=["Kondisi Perabotan"])
+    lantai = h["Jumlah Lantai"].fillna(h["Jumlah Lantai"].max())
+    tak_logis = h["Luas Bangunan"] > 2 * h["Luas Tanah"] * lantai
+    h = h[~tak_logis]
+    bersih = h.copy()
+    X, y = h.drop(columns=["Price"]), np.log1p(h["Price"])
+    X_tmp, X_te, y_tmp, y_te = train_test_split(X, y, test_size=0.1, random_state=42)
+    X_tr, X_va, y_tr, y_va = train_test_split(X_tmp, y_tmp, test_size=0.2, random_state=42)
+    harga_m2 = np.expm1(y_tr) / X_tr["Luas Tanah"]
+    lo, hi = harga_m2.quantile([0.001, 0.999])
+    keep = harga_m2.between(lo, hi)
+    X_tr, y_tr = X_tr[keep].copy(), y_tr[keep]
+    X_va, X_te = X_va.copy(), X_te.copy()
+    clip = {}
+    for c in ["Luas Tanah", "Luas Bangunan"]:
+        clip[c] = [float(v) for v in X_tr[c].quantile([0.01, 0.99])]
+        for d in (X_tr, X_va, X_te):
+            d[c] = d[c].clip(*clip[c])
+    median_daya = float(X_tr["Daya Listrik"].median())
+    for d in (X_tr, X_va, X_te):
+        d["Daya_hilang"] = d["Daya Listrik"].isna().astype(int)
+        d["Daya Listrik"] = d["Daya Listrik"].fillna(median_daya)
+        d["Rasio_Bangunan_Tanah"] = d["Luas Bangunan"] / d["Luas Tanah"]
+    kat = {c: sorted(X_tr[c].dropna().astype(str).unique()) for c in KOLOM_TEKS}
+    return {"Xtr": X_tr[FITUR], "Xva": X_va[FITUR], "Xte": X_te[FITUR], "ytr": y_tr, "yva": y_va, "yte": y_te, "clip": clip,
+            "median_daya": median_daya, "kat": kat, "bersih": bersih, "n_awal": n_awal, "n_dup": n_dup, "n_tak_logis": int(tak_logis.sum()),
+            "n_trim": int((~keep).sum())}
+
+
+@st.cache_data(show_spinner="Membaca dan membersihkan data ...")
+def data_siap():
+    """Hasil siapkan_data atau None bila CSV tidak ada / gagal dibaca."""
     df = _baca_csv()
     if df is None:
         return None
     try:
-        h = df.copy()
-        for c in ["Price", "Luas Bangunan", "Luas Tanah"]:
-            h[c] = h[c].replace("[^0-9]", "", regex=True).astype(float)
-        for c in ["Kamar Tidur", "Kamar Mandi", "Daya Listrik"]:
-            h[c] = pd.to_numeric(h[c], errors="coerce")
-        h["Daya Listrik"] = h["Daya Listrik"].fillna(h["Daya Listrik"].mean())
-        h = h.dropna(subset=["Price", "Luas Bangunan", "Luas Tanah", "Kamar Tidur", "Kamar Mandi"])
-        h["Rasio_Bangunan_Tanah"] = h["Luas Bangunan"] / h["Luas Tanah"]
-        return h[FITUR].copy(), np.log1p(h["Price"]), h["Price"]
+        return siapkan_data(df)
     except Exception:
         return None
+
+
+def data_bersih():
+    """(fitur, log harga, harga asli) data setelah dibersihkan (nilai asli, belum di-clip) untuk statistik dan eksplorasi."""
+    s = data_siap()
+    if s is None:
+        return None
+    b = s["bersih"]
+    return b.drop(columns=["Price"]), np.log1p(b["Price"]), b["Price"]
 
 
 @st.cache_resource(show_spinner="Memuat model ...")
@@ -105,7 +141,7 @@ def muat_model():
     try:
         obj = joblib.load(MODEL_PATH)
     except Exception as e:                                               # biasanya beda versi scikit-learn / xgboost / catboost
-        return None, f"Model gagal dimuat ({type(e).__name__}: {e}). Samakan versi library dengan requirements.txt (scikit-learn==1.6.1)."
+        return None, f"Model gagal dimuat ({type(e).__name__}: {e}). Samakan versi library dengan requirements.txt."
     if not isinstance(obj, dict) or not any(k in obj for k in KUNCI_MODEL.values()):
         return None, "Isi models.joblib tidak dikenali (diharapkan dict dengan kunci 'rf', 'xgb', 'catb')."
     return obj, None
@@ -113,38 +149,46 @@ def muat_model():
 
 @st.cache_data(show_spinner=False)
 def kategori_form(_models) -> dict[str, list[str]]:
-    """Daftar kategori tiap kolom teks. Prioritas: data asli (sama dengan astype('category') saat training), lalu pipeline Random Forest."""
-    out: dict[str, list[str]] = {}
-    d = data_bersih()
-    if d is not None:
-        for c in KOLOM_TEKS:
-            out[c] = sorted(d[0][c].dropna().astype(str).unique())
-        return out
-    rf = (_models or {}).get("rf")
-    if rf is not None:
-        prep = rf.named_steps["prep"]
-        blok = {n: cols for n, _, cols in prep.transformers_}
-        out["Kecamatan"] = [str(x) for x in prep.named_transformers_["kec"].named_steps["te"].categories_[0]]
-        ohe = prep.named_transformers_["teks"].named_steps["ohe"]
-        for col, cats in zip(blok["teks"], ohe.categories_):
-            out[col] = [str(x) for x in cats]
+    """Daftar kategori tiap kolom teks = kategori pada data latih (sama dengan CategoricalDtype saat training)."""
+    d = data_siap()
+    return dict(d["kat"]) if d is not None else {}
+
+
+def _metrik(yte, p) -> dict:
+    """Metrik skala log (utama) dan skala Rupiah (juta) - sama dengan fungsi metrik di Train.py."""
+    a_idr, p_idr = np.expm1(np.asarray(yte, dtype=float)), np.expm1(np.asarray(p, dtype=float))
+    return {"MAE": mean_absolute_error(yte, p), "RMSE": float(np.sqrt(mean_squared_error(yte, p))), "R2": r2_score(yte, p),
+            "MAE_Rp": mean_absolute_error(a_idr, p_idr) / 1e6, "RMSE_Rp": float(np.sqrt(mean_squared_error(a_idr, p_idr))) / 1e6,
+            "R2_Rp": r2_score(a_idr, p_idr)}
+
+
+def _pohon_terbaik(models) -> dict[str, int]:
+    """Iterasi/jumlah pohon terbaik pada data validasi (sama dengan garis merah pada kurva pembelajaran)."""
+    out = {}
+    try:
+        out["XGBoost"] = int(models["xgb"].named_steps["model"].best_iteration) + 1
+    except Exception:
+        pass
+    try:
+        out["CatBoost"] = int(models["catb"].named_steps["model"].get_best_iteration()) + 1
+    except Exception:
+        pass
     return out
 
 
 @st.cache_data(show_spinner="Menghitung evaluasi dari model ...")
 def evaluasi_live(_models):
-    """MAE/RMSE/R2 pada data uji + feature importance, dihitung dari model yang dimuat (bukan angka tempelan)."""
-    d = data_bersih()
-    if d is None or not _models:
+    """MAE/RMSE/R2 pada data uji + baseline + feature importance, dihitung dari model yang dimuat (bukan angka tempelan)."""
+    s = data_siap()
+    if s is None or not _models:
         return None
-    X, y, _ = d
-    _, Xte, _, yte = train_test_split(X, y, test_size=0.1, random_state=42)      # split yang sama dengan Train.py
+    Xte, yte = s["Xte"], s["yte"]
     kat = kategori_form(_models)
     pred = {n: _models[k].predict(siapkan(Xte, k, kat)) for n, k in KUNCI_MODEL.items() if k in _models}
     if "XGBoost" in pred and "CatBoost" in pred:
         pred[NAMA_MODEL[3]] = (pred["XGBoost"] + pred["CatBoost"]) / 2
-    metrik = pd.DataFrame({n: {"MAE": mean_absolute_error(yte, p), "RMSE": float(np.sqrt(mean_squared_error(yte, p))), "R2": r2_score(yte, p)}
-                           for n, p in pred.items()}).T
+    pred[BASELINE] = np.full(len(yte), float(np.median(s["ytr"])))             # DummyRegressor(strategy="median") pada Train.py
+    metrik = pd.DataFrame({n: _metrik(yte, p) for n, p in pred.items()}).T.sort_values("RMSE")
     metrik.index.name = "Model"
     fi = {}
     if "rf" in _models:                                                  # kolom one-hot/penanda digabung ke fitur asal (seperti Train.py)
@@ -155,28 +199,31 @@ def evaluasi_live(_models):
     for n, k in (("XGBoost", "xgb"), ("CatBoost", "catb")):
         if k in _models:
             fi[n] = pd.Series(_models[k].named_steps["model"].feature_importances_, index=FITUR)
-    fi = {n: (v / v.sum()).rename(index={"Rasio_Bangunan_Tanah": "Rasio Bangunan/Tanah"}) for n, v in fi.items()}
-    return {"metrik": metrik, "fi": fi, "n_uji": len(yte), "n_data": len(X), "n_kec": int(X["Kecamatan"].nunique())}
+    ganti = {"Rasio_Bangunan_Tanah": "Rasio Bangunan/Tanah", "Daya_hilang": "Penanda Daya Listrik kosong"}
+    fi = {n: (v / v.sum()).rename(index=ganti) for n, v in fi.items()}
+    terbaik = _pohon_terbaik(_models)
+    if "rf" in _models:                                                  # jumlah pohon RF dengan RMSE validasi terendah (seperti Train.py)
+        try:
+            rf = _models["rf"]
+            Xv = rf[:-1].transform(siapkan(s["Xva"], "rf", kat))
+            tp = np.array([t.predict(Xv) for t in rf.named_steps["model"].estimators_])
+            cum = np.cumsum(tp, axis=0) / np.arange(1, len(tp) + 1)[:, None]
+            terbaik["Random Forest"] = int(np.argmin(np.sqrt(((cum - np.asarray(s["yva"])) ** 2).mean(axis=1)))) + 1
+        except Exception:
+            pass
+    return {"metrik": metrik, "fi": fi, "n_uji": len(yte), "n_data": len(s["bersih"]), "n_kec": int(s["bersih"]["Kecamatan"].nunique()), "terbaik": terbaik}
 
 
 @st.cache_data(show_spinner=False)
 def data_kecamatan(_models) -> pd.DataFrame:
-    """Harga tipikal per kecamatan: median harga pada dataset; bila CSV tidak ada, dari target encoding model Random Forest."""
+    """Harga tipikal per kecamatan: median harga pada dataset yang sudah dibersihkan."""
     d = data_bersih()
-    if d is not None:
-        g = pd.DataFrame({"Kecamatan": d[0]["Kecamatan"].astype(str).str.lower(), "Harga": d[2].values})
-        r = g.groupby("Kecamatan")["Harga"].agg(["median", "count", "mean"]).reset_index()
-        r.columns = ["Kecamatan", "Harga", "Jumlah data", "Rata-rata"]
-        r["Sumber"] = "Median harga pada dataset"
-        return r
-    rf = (_models or {}).get("rf")
-    if rf is None:
-        return pd.DataFrame(columns=["Kecamatan", "Harga", "Jumlah data", "Sumber"])
-    te = rf.named_steps["prep"].named_transformers_["kec"].named_steps["te"]
-    r = pd.DataFrame({"Kecamatan": [str(x) for x in te.categories_[0]], "Harga": np.expm1(te.encodings_[0])})
-    r["Jumlah data"] = np.nan
-    r["Rata-rata"] = np.nan
-    r["Sumber"] = "Rata-rata log harga (target encoding model Random Forest)"
+    if d is None:
+        return pd.DataFrame(columns=["Kecamatan", "Harga", "Jumlah data", "Rata-rata", "Sumber"])
+    g = pd.DataFrame({"Kecamatan": d[0]["Kecamatan"].astype(str).str.lower(), "Harga": d[2].values})
+    r = g.groupby("Kecamatan")["Harga"].agg(["median", "count", "mean"]).reset_index()
+    r.columns = ["Kecamatan", "Harga", "Jumlah data", "Rata-rata"]
+    r["Sumber"] = "Median harga pada dataset"
     return r
 
 
@@ -205,18 +252,37 @@ def rp_penuh(v: float) -> str:
     return f"Rp {_id(round(v))}"
 
 
-def bangun_input(v: dict) -> pd.DataFrame:
-    baris = {c: v.get(c, np.nan) for c in FITUR if c != "Rasio_Bangunan_Tanah"}
-    baris["Rasio_Bangunan_Tanah"] = v["Luas Bangunan"] / v["Luas Tanah"]
+def bangun_input(v: dict, par: dict | None = None) -> pd.DataFrame:
+    """Terapkan preprocessing Train.py pada satu rumah: winsorizing luas (batas data latih), Daya_hilang + median, lalu rasio."""
+    par = par or data_siap()
+    lt = float(np.clip(v["Luas Tanah"], *par["clip"]["Luas Tanah"]))
+    lb = float(np.clip(v["Luas Bangunan"], *par["clip"]["Luas Bangunan"]))
+    daya = v.get("Daya Listrik", np.nan)
+    hilang = int(pd.isna(daya))
+    baris = {c: v.get(c, np.nan) for c in FITUR}
+    baris.update({"Luas Tanah": lt, "Luas Bangunan": lb, "Daya Listrik": par["median_daya"] if hilang else float(daya),
+                  "Daya_hilang": hilang, "Rasio_Bangunan_Tanah": lb / lt})
     return pd.DataFrame([baris], columns=FITUR)
 
 
+def catatan_clip(v: dict, par: dict | None = None) -> list[str]:
+    """Pesan bila luas yang diisi di luar rentang data latih (nilai dipotong ke batas, sama seperti saat training)."""
+    par = par or data_siap()
+    out = []
+    for c, satuan in (("Luas Tanah", "luas tanah"), ("Luas Bangunan", "luas bangunan")):
+        lo, hi = par["clip"][c]
+        if not lo <= v[c] <= hi:
+            out.append(f"{satuan.capitalize()} {_id(v[c])} m² di luar rentang data latih ({_id(lo)}–{_id(hi)} m²); model memakai batas terdekat "
+                       f"({_id(min(max(v[c], lo), hi))} m²).")
+    return out
+
+
 def siapkan(df: pd.DataFrame, kunci: str, kategori: dict) -> pd.DataFrame:
-    """Format fitur persis seperti saat training tiap model (lihat notebook)."""
-    d = df.copy()
+    """Format fitur persis seperti saat training tiap model (lihat Train.py)."""
+    d = df[FITUR].copy()
     for c in FITUR:
         if c not in KOLOM_TEKS:
-            d[c] = d[c].astype(float)
+            d[c] = d[c].astype(int if c == "Daya_hilang" else float)
     if kunci == "xgb":                                                   # tipe category, NaN dibiarkan
         for c in KOLOM_TEKS:
             d[c] = pd.Categorical(d[c], categories=kategori.get(c) or sorted(d[c].dropna().unique()))
@@ -230,13 +296,28 @@ def siapkan(df: pd.DataFrame, kunci: str, kategori: dict) -> pd.DataFrame:
 
 
 def prediksi_log(models: dict, df: pd.DataFrame, kategori: dict, nama: list[str] | None = None) -> dict[str, float]:
-    """Prediksi (skala log) tiap model yang diminta; default semua model dasar."""
-    hasil = {}
-    for n in nama or list(KUNCI_MODEL):
-        k = KUNCI_MODEL[n]
-        if k in models:
-            hasil[n] = float(models[k].predict(siapkan(df, k, kategori))[0])
-    return hasil
+    """Prediksi (skala log) tiap model yang diminta; default semua model dasar. Ensemble = rata-rata log XGBoost dan CatBoost."""
+    minta = list(nama or KUNCI_MODEL)
+    perlu = set(minta) | ({"XGBoost", "CatBoost"} if ENSEMBLE in minta else set())
+    dasar = {}
+    for n, k in KUNCI_MODEL.items():
+        if n in perlu and k in models:
+            dasar[n] = float(models[k].predict(siapkan(df, k, kategori))[0])
+    if ENSEMBLE in minta and "XGBoost" in dasar and "CatBoost" in dasar:
+        dasar[ENSEMBLE] = (dasar["XGBoost"] + dasar["CatBoost"]) / 2
+    return {n: dasar[n] for n in minta if n in dasar}                    # urutan sesuai permintaan
+
+
+def model_tersedia(models: dict) -> list[str]:
+    """Model yang bisa dipilih di tab Prediksi/Peta; ensemble butuh XGBoost dan CatBoost sekaligus."""
+    ada = []
+    for m in PREDIKSI_MODEL:
+        if m == ENSEMBLE:
+            if "xgb" in models and "catb" in models:
+                ada.append(m)
+        elif KUNCI_MODEL[m] in models:
+            ada.append(m)
+    return ada
 
 
 # ----------------------------------------------------------------------------- tampilan
@@ -267,7 +348,7 @@ div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:20px}
 .stButton>button,[data-testid="stFormSubmitButton"] button{border-radius:999px;padding:.55rem 1.7rem;font-weight:700}
 button[data-baseweb="tab"] p{font-weight:600;font-size:1rem}
 </style>"""
-PREDIKSI_MODEL = ["XGBoost", "CatBoost"]                                 # dua pilihan model pada tab Prediksi
+PREDIKSI_MODEL = NAMA_MODEL                                               # empat pilihan model pada tab Prediksi
 ACUAN = {"Luas Tanah": 100.0, "Luas Bangunan": 120.0, "Kamar Tidur": 3, "Kamar Mandi": 2}
 MIN_DATA_KEC = 30                                                         # di bawah ini, estimasi kecamatan diberi peringatan
 
@@ -281,20 +362,23 @@ def default_detail(_models) -> dict:
     """Nilai bawaan kolom detail: kategori terbanyak dan median numerik pada data (bukan angka karangan)."""
     out = {c: MODE_DEFAULT.get(c, NA) for c in KOLOM_TEKS[1:]}
     out.update({"Daya Listrik": 2200, "Jumlah Lantai": 2})
-    d = data_bersih()
+    d, s = data_bersih(), data_siap()
     if d is not None:
         X = d[0]
         for c in KOLOM_TEKS[1:]:
             m = X[c].mode(dropna=True)
             if len(m):
                 out[c] = str(m.iloc[0])
-        out["Daya Listrik"] = int(min(max(round(X["Daya Listrik"].median()), 450), 50000))
+        out["Daya Listrik"] = int(min(max(round(s["median_daya"]), 450), 50000))
         out["Jumlah Lantai"] = int(min(max(round(X["Jumlah Lantai"].median()), 1), 10)) if X["Jumlah Lantai"].notna().any() else 2
     return out
 
 
 def prediksi_batch(models: dict, nama: str, baris: list[dict], kategori: dict) -> np.ndarray:
-    df = pd.concat([bangun_input(v) for v in baris], ignore_index=True)
+    par = data_siap()
+    df = pd.concat([bangun_input(v, par) for v in baris], ignore_index=True)
+    if nama == ENSEMBLE:
+        return (models["xgb"].predict(siapkan(df, "xgb", kategori)) + models["catb"].predict(siapkan(df, "catb", kategori))) / 2
     kunci = KUNCI_MODEL[nama]
     return models[kunci].predict(siapkan(df, kunci, kategori))
 
@@ -310,8 +394,8 @@ def header(d):
     for kol, (angka, ket) in zip(c, [(n, "data iklan rumah"), (kec, "kecamatan"), (med, "median harga")]):
         kol.markdown(f'<div class="kpi"><div class="angka">{angka}</div><div class="ket">{ket}</div></div>', unsafe_allow_html=True)
     st.markdown('<hr class="garis">', unsafe_allow_html=True)
-    st.markdown('<div class="banner"><span class="pill">Model final</span>Estimasi dihitung oleh model <b>XGBoost</b> atau <b>CatBoost</b> hasil pelatihan '
-                '(<code>Train.py</code>); pilih salah satu pada tab Prediksi. Perbandingan semua model ada di tab Performa Model.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="banner">Estimasi dihitung oleh model <b>Random Forest</b>, <b>XGBoost</b>, <b>CatBoost</b>, atau <b>ensemble XGBoost–CatBoost</b> '
+                'hasil pelatihan (<code>Train.py</code>); pilih salah satu pada tab Prediksi. Perbandingan kinerja semua model ada di tab Performa Model.</div>', unsafe_allow_html=True)
     st.write("")
 
 
@@ -321,7 +405,7 @@ def inisialisasi_form(kategori, kec_label, dflt, tersedia, ev):
     ss.setdefault("in_Kecamatan", next(iter(kec_label)))
     for k, v in {"in_Luas Tanah": ACUAN["Luas Tanah"], "in_Luas Bangunan": ACUAN["Luas Bangunan"], "in_Kamar Tidur": ACUAN["Kamar Tidur"],
                  "in_Kamar Mandi": ACUAN["Kamar Mandi"], "in_lantai_tahu": True, "in_Jumlah Lantai": dflt["Jumlah Lantai"],
-                 "in_Daya Listrik": dflt["Daya Listrik"]}.items():
+                 "in_daya_tahu": True, "in_Daya Listrik": dflt["Daya Listrik"]}.items():
         ss.setdefault(k, v)
     for c in KOLOM_TEKS[1:]:
         pilihan = [NA] + kategori.get(c, [])
@@ -339,31 +423,9 @@ def tab_prediksi(models, kategori, dflt, tersedia):
     def opsi(c):
         return [NA] + kategori.get(c, [])
 
-    def terapkan_contoh():
-        c = CONTOH[st.session_state["contoh"]]
-        if c is None:
-            return
-        for k, val in c.items():
-            if k == "Baris":
-                continue
-            elif k == "Lantai_tahu":
-                st.session_state["in_lantai_tahu"] = val
-            elif k in KOLOM_TEKS:
-                pilihan = list(kec_label) if k == "Kecamatan" else opsi(k)
-                if val in pilihan:
-                    st.session_state[f"in_{k}"] = val
-            else:
-                st.session_state[f"in_{k}"] = val
-
     kiri, kanan = st.columns([5, 6], gap="large")
     with kiri:
         with st.container(border=True):
-            st.selectbox("Isi cepat dengan contoh dari dataset", list(CONTOH), key="contoh", on_change=terapkan_contoh)
-            cnt = CONTOH.get(st.session_state.get("contoh"))
-            d = data_bersih() if cnt and "Baris" in cnt else None
-            if d is not None and cnt["Baris"] in d[2].index:
-                aktual = float(d[2].loc[cnt["Baris"]])
-                st.caption(f"Harga asli baris {cnt['Baris']} pada dataset: **{rp(aktual)}** ({rp_penuh(aktual)}), sebagai pembanding hasil prediksi.")
             with st.form("form_prediksi", border=False):
                 st.radio("Model prediksi", tersedia, horizontal=True, key="model_utama")
                 kec = st.selectbox("Kecamatan", list(kec_label), key="in_Kecamatan")
@@ -386,6 +448,7 @@ def tab_prediksi(models, kategori, dflt, tersedia):
                     with e2:
                         lantai_tahu = st.checkbox("Jumlah lantai diketahui", key="in_lantai_tahu")
                         lantai = st.number_input("Jumlah lantai", min_value=1, max_value=10, step=1, key="in_Jumlah Lantai")
+                        daya_tahu = st.checkbox("Daya listrik diketahui", key="in_daya_tahu")
                         daya = st.number_input("Daya listrik (VA)", min_value=450, max_value=50000, step=100, key="in_Daya Listrik")
                         makan = st.selectbox("Ruang makan", opsi("Ruang Makan"), key="in_Ruang Makan")
                         tamu = st.selectbox("Ruang tamu", opsi("Ruang Tamu"), key="in_Ruang Tamu")
@@ -397,13 +460,14 @@ def tab_prediksi(models, kategori, dflt, tersedia):
             def nilai(x):
                 return np.nan if x == NA else x
             v = {"Kecamatan": kec_label[kec], "Kamar Tidur": kt, "Kamar Mandi": km, "Luas Tanah": lt, "Luas Bangunan": lb, "Sertifikat": nilai(sert),
-                 "Daya Listrik": daya, "Ruang Makan": nilai(makan), "Ruang Tamu": nilai(tamu), "Jumlah Lantai": lantai if lantai_tahu else np.nan,
+                 "Daya Listrik": daya if daya_tahu else np.nan, "Ruang Makan": nilai(makan), "Ruang Tamu": nilai(tamu), "Jumlah Lantai": lantai if lantai_tahu else np.nan,
                  "Hadap": nilai(hadap), "Terjangkau Internet": nilai(net), "Lebar Jalan": nilai(jalan), "Sumber Air": nilai(air), "Hook": nilai(hook),
                  "Kondisi Properti": nilai(kondisi)}
-            df = bangun_input(v)
+            par = data_siap()
+            df = bangun_input(v, par)
             try:
                 st.session_state["hasil"] = {"df": df, "log": prediksi_log(models, df, kategori, tersedia), "utama": st.session_state["model_utama"],
-                                             "kec": v["Kecamatan"], "lb": float(lb)}
+                                             "kec": v["Kecamatan"], "lb": float(lb), "catatan": catatan_clip(v, par)}
             except Exception as e:
                 st.error(f"Prediksi gagal ({type(e).__name__}: {e}). Periksa kesesuaian versi library dengan requirements.txt.")
         h = st.session_state.get("hasil")
@@ -423,8 +487,15 @@ def tampil_hasil(h, models, ev):
     kisaran = f'<div class="kisaran">Kisaran {rp(float(np.expm1(log_p - rmse)))} – {rp(float(np.expm1(log_p + rmse)))}</div>' if rmse else ""
     st.markdown(f'<div class="hasil"><div class="label">Estimasi harga, {h["kec"].title()} <span class="pill">{utama}</span></div>'
                 f'<div class="angka">{rp(harga)}</div>{kisaran}</div>', unsafe_allow_html=True)
-    st.markdown(f'<div class="catatan">{rp_penuh(harga)}. Kisaran = estimasi ± 1 RMSE uji model pada skala log (indikatif, bukan selang kepercayaan statistik). '
+    for pesan in h.get("catatan", []):
+        st.info(pesan)
+    st.markdown(f'<div class="catatan">Kisaran = estimasi ± 1 RMSE uji model pada skala log (indikatif, bukan selang kepercayaan statistik). '
                 'Hasil merupakan estimasi berdasarkan pola pada data, bukan penetapan harga resmi.</div>', unsafe_allow_html=True)
+    k1, k2 = st.columns(2)
+    k1.markdown(kartu_mini("Prediksi (skala log)", _id(log_p, 4), "Keluaran langsung model: log(1 + harga)."), unsafe_allow_html=True)
+    k2.markdown(kartu_mini("Harga asli (Rp)", rp_penuh(harga), "Prediksi log dikembalikan ke Rupiah: e^prediksi - 1."), unsafe_allow_html=True)
+    st.caption(f"Model memprediksi log(1 + harga). Harga asli = e^{_id(log_p, 4)} − 1 = {rp_penuh(harga)}. "
+               "Nilai log ditampilkan dibulatkan 4 desimal, jadi hitungan manual dengan angka itu bisa selisih tipis.")
     stat = data_kecamatan(models)
     t = stat[stat["Kecamatan"] == h["kec"]]
     med_kec = float(t["Harga"].iloc[0]) if len(t) else None
@@ -436,8 +507,9 @@ def tampil_hasil(h, models, ev):
     if pd.notna(n) and n < MIN_DATA_KEC:
         st.warning(f"Data {h['kec'].title()} hanya {int(n)} baris (kurang dari {MIN_DATA_KEC}); estimasi dan median kecamatan ini kurang dapat diandalkan.")
     if len(h["log"]) > 1:
-        with st.expander("Bandingkan kedua model"):
-            tab = pd.DataFrame({"Model": list(h["log"]), "Estimasi": [rp(float(np.expm1(x))) for x in h["log"].values()],
+        with st.expander("Bandingkan semua model"):
+            tab = pd.DataFrame({"Model": list(h["log"]), "Prediksi (log)": [_id(x, 4) for x in h["log"].values()],
+                                "Estimasi (Rp)": [rp(float(np.expm1(x))) for x in h["log"].values()],
                                 "Selisih vs model terpilih": [f"{(np.expm1(x) / harga - 1) * 100:+.1f}%".replace(".", ",") for x in h["log"].values()]})
             st.dataframe(tab, hide_index=True)
     with st.expander("Data masukan yang dikirim ke model"):
@@ -470,7 +542,7 @@ def tab_peta(models, kategori, dflt, tersedia):
     d = data_kecamatan(models)
     geo = muat_geojson()
     if d.empty:
-        st.error("Data kecamatan tidak tersedia (butuh CSV atau models.joblib dengan Random Forest).")
+        st.error("Data kecamatan tidak tersedia (butuh Data_Harga_Rumah_Surabaya.csv).")
         return
     if geo is None:
         st.error("Berkas data/surabaya_kecamatan.geojson tidak ditemukan atau rusak.")
@@ -524,23 +596,29 @@ def tab_peta(models, kategori, dflt, tersedia):
 def tab_performa(models):
     ev = evaluasi_live(models)
     if ev is None:
-        st.info("Evaluasi dihitung dari CSV; Data_Harga_Rumah_Surabaya.csv tidak ditemukan di folder web.py.")
+        st.info("Evaluasi dihitung dari CSV; Data_Harga_Rumah_Surabaya.csv tidak ditemukan di folder Web.py.")
         return
     metrik = ev["metrik"]
+    model_saja = metrik.drop(index=BASELINE, errors="ignore")
     st.subheader("Perbandingan model")
-    st.caption(f"Dihitung langsung dari models.joblib pada {_id(ev['n_uji'])} data uji (split sama dengan Train.py, random_state=42). "
+    st.caption(f"Dihitung langsung dari models.joblib pada {_id(ev['n_uji'])} data uji (split dan preprocessing sama dengan Train.py, random_state=42). "
                "MAE dan RMSE dalam skala log(1 + harga); makin kecil makin baik. R² makin besar makin baik.")
     c = st.columns(3)
     for kol, (jdl, kolm, fn) in zip(c, [("MAE terkecil", "MAE", "idxmin"), ("RMSE terkecil", "RMSE", "idxmin"), ("R² tertinggi", "R2", "idxmax")]):
-        pilih = getattr(metrik[kolm], fn)()
-        kol.markdown(kartu_mini(jdl, f"{metrik.loc[pilih, kolm]:.4f}".replace(".", ","), pilih), unsafe_allow_html=True)
+        pilih = getattr(model_saja[kolm], fn)()
+        kol.markdown(kartu_mini(jdl, f"{model_saja.loc[pilih, kolm]:.4f}".replace(".", ","), pilih), unsafe_allow_html=True)
     st.write("")
     tab = metrik.copy()
     tab["Perkiraan galat relatif (e^MAE - 1)"] = np.expm1(tab["MAE"]) * 100
-    st.dataframe(tab, column_config={"MAE": st.column_config.NumberColumn(format="%.4f"), "RMSE": st.column_config.NumberColumn(format="%.4f"),
-                                     "R2": st.column_config.NumberColumn("R²", format="%.4f"),
-                                     "Perkiraan galat relatif (e^MAE - 1)": st.column_config.NumberColumn(format="%.1f%%")})
-    panjang = metrik.reset_index().melt("Model", ["MAE", "RMSE"], var_name="Metrik", value_name="Nilai")
+    st.dataframe(tab, column_config={
+        "MAE": st.column_config.NumberColumn("MAE (log)", format="%.4f"), "RMSE": st.column_config.NumberColumn("RMSE (log)", format="%.4f"),
+        "R2": st.column_config.NumberColumn("R² (log)", format="%.4f"),
+        "MAE_Rp": st.column_config.NumberColumn("MAE (Rp juta)", format="%.1f"), "RMSE_Rp": st.column_config.NumberColumn("RMSE (Rp juta)", format="%.1f"),
+        "R2_Rp": st.column_config.NumberColumn("R² (Rupiah)", format="%.4f"),
+        "Perkiraan galat relatif (e^MAE - 1)": st.column_config.NumberColumn(format="%.1f%%")})
+    st.caption("Baseline = selalu menebak median harga data latih (DummyRegressor); model yang berguna harus jauh lebih baik dari baris ini. "
+               "Kolom (Rp juta) dan R² (Rupiah) dihitung setelah prediksi dikembalikan ke Rupiah, sehingga rumah mahal berpengaruh lebih besar.")
+    panjang = model_saja.reset_index().melt("Model", ["MAE", "RMSE"], var_name="Metrik", value_name="Nilai")
     st.altair_chart(alt.Chart(panjang).mark_bar().encode(
         x=alt.X("Model:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)), y="Nilai:Q", xOffset="Metrik:N",
         color=alt.Color("Metrik:N", scale=alt.Scale(range=["#93c5fd", "#1d4ed8"])), tooltip=["Model", "Metrik", alt.Tooltip("Nilai:Q", format=".4f")]).properties(height=300))
@@ -549,7 +627,20 @@ def tab_performa(models):
     besar, kecil = CV["Selisih (gap)"].idxmax(), CV["Selisih (gap)"].idxmin()
     st.caption("Selisih (gap) = RMSE validasi silang − RMSE latih; gap besar menandakan model cenderung menghafal data latih. "
                f"{besar} gap terbesar ({CV.loc[besar, 'Selisih (gap)']:.4f}), {kecil} terkecil ({CV.loc[kecil, 'Selisih (gap)']:.4f}). "
-               "Dihitung dengan kode Cross-val di Train.py (butuh pelatihan ulang, jadi tidak dapat dibaca dari models.joblib).")
+               "Dihitung dengan kode Cross-val di Train.py (butuh pelatihan ulang, jadi disalin dari keluaran Train.py, tidak dapat dibaca dari models.joblib).")
+    st.subheader("Kurva pembelajaran")
+    kurva = [("XGBoost", "xgb_learning_curve.png", "iterasi"), ("Random Forest", "rf_learning_curve.png", "pohon"), ("CatBoost", "catb_learning_curve.png", "iterasi")]
+    ada = [(n, BASE / f, u) for n, f, u in kurva if (BASE / f).exists()]
+    if ada:
+        for kol, (n, p, u) in zip(st.columns(len(ada)), ada):
+            kol.image(str(p))
+            t = ev["terbaik"].get(n)
+            kol.caption(f"{n}: {u} terbaik pada data validasi = {t}." if t else n)
+        st.caption("Garis biru = RMSE data latih, oranye putus-putus = RMSE validasi, garis merah = iterasi/jumlah pohon terbaik pada validasi. "
+                   "Jarak antara kedua kurva menunjukkan seberapa besar model menghafal data latih. Bila garis merah berada di ujung kanan "
+                   "(seperti CatBoost), early stopping belum sempat berhenti, jadi iterasi lebih banyak masih mungkin menurunkan error validasi.")
+    else:
+        st.info("Gambar kurva pembelajaran (xgb_/rf_/catb_learning_curve.png) tidak ditemukan di folder Web.py.")
     st.subheader("Tingkat kepentingan fitur")
     model = st.radio("Model", list(ev["fi"]), horizontal=True, key="fi_model")
     s = ev["fi"][model].sort_values(ascending=False)
@@ -559,7 +650,7 @@ def tab_performa(models):
         tooltip=["Fitur", alt.Tooltip("Kontribusi:Q", format=".1%")]).properties(height=470))
     st.write("**Tiga fitur terpenting:** " + ", ".join(f"{r.Fitur} ({_id(r.Kontribusi * 100, 1)}%)" for r in df.head(3).itertuples()))
     st.caption("Dibaca langsung dari model dan dinormalkan agar jumlahnya 100%, sehingga urutan ketiga model dapat dibandingkan. "
-               "Pada Random Forest, kolom one-hot dan penanda missing digabung kembali ke fitur aslinya.")
+               "Pada Random Forest, kolom one-hot dan penanda missing digabung kembali ke fitur aslinya. Ini menunjukkan seberapa besar fitur dipakai model, bukan hubungan sebab-akibat.")
 
 
 # ----------------------------------------------------------------------------- tab eksplorasi
@@ -600,30 +691,42 @@ def tab_eksplorasi():
 
 
 # ----------------------------------------------------------------------------- tab tentang
-def tab_tentang():
+def tab_tentang(models):
+    sd = data_siap()
+    if sd is not None:
+        ntr, nva, nte = len(sd["Xtr"]), len(sd["Xva"]), len(sd["Xte"])
+        lt, lb = sd["clip"]["Luas Tanah"], sd["clip"]["Luas Bangunan"]
+        data_txt = (f"Surabaya Housing Dataset (Kaggle, hanselds): 8.980 baris dan 18 kolom dari 27 kecamatan. Setelah dibersihkan ({_id(sd['n_dup'])} duplikat dan "
+                    f"{_id(sd['n_tak_logis'])} baris luas bangunan tak logis dibuang) tersisa {_id(len(sd['bersih']))} baris. ")
+        split_txt = f"Pembagian data: {_id(ntr)} latih, {_id(nva)} validasi, {_id(nte)} uji."
+        prep_txt = (f"Pada data latih, {_id(sd['n_trim'])} baris dengan harga per m² tanah ekstrem (0,1% terendah dan tertinggi) dibuang, luas tanah dan luas bangunan dipotong pada persentil 1–99% "
+                    f"({_id(lt[0])}–{_id(lt[1])} m² dan {_id(lb[0])}–{_id(lb[1])} m²), dan Daya Listrik yang kosong diisi median data latih ({_id(sd['median_daya'])} VA) "
+                    "disertai penanda *Daya_hilang*. Seluruh statistik ini dihitung dari data latih saja.")
+    else:
+        data_txt = split_txt = prep_txt = ""
     st.subheader("Tentang aplikasi")
-    st.markdown("""
+    st.markdown(f"""
 Aplikasi ini bagian dari penelitian Kelompok 7 tentang prediksi harga rumah di Kota Surabaya. Model yang dibandingkan: Random Forest, XGBoost, CatBoost,
-dan ensemble XGBoost–CatBoost, dengan evaluasi MAE, RMSE, dan R². Pada tab Prediksi tersedia dua pilihan model: **XGBoost** atau **CatBoost**.
+dan ensemble XGBoost–CatBoost, dengan evaluasi MAE, RMSE, dan R² serta pembanding baseline. Pada tab Prediksi tersedia empat pilihan model: **Random Forest**, **XGBoost**, **CatBoost**, atau **ensemble XGBoost–CatBoost**.
 
 **Cara menggunakan**
-1. Buka tab **Prediksi**, pilih model (XGBoost atau CatBoost), lalu isi kecamatan, luas tanah, luas bangunan, kamar tidur, dan kamar mandi.
+1. Buka tab **Prediksi**, pilih model, lalu isi kecamatan, luas tanah, luas bangunan, kamar tidur, dan kamar mandi.
 2. Bila perlu, buka **Detail tambahan** untuk sertifikat, kondisi, hadap, dan fitur lain. Biarkan bawaan bila tidak tahu.
-3. Tekan **Hitung estimasi**, lalu baca estimasi harga, kisaran, dan perbandingannya dengan median kecamatan.
+3. Tekan **Hitung estimasi**, lalu baca estimasi harga (prediksi skala log dan harga asli dalam Rupiah), kisaran, dan perbandingannya dengan median kecamatan.
 4. Gunakan tab **Peta Harga**, **Performa Model**, dan **Eksplorasi Data** untuk memahami sebaran harga dan kualitas model.
 
-**Data.** Surabaya Housing Dataset (Kaggle, hanselds): 8.980 baris dan 18 kolom dari 27 kecamatan. Target adalah harga (`Price`) yang dilatih pada skala log(1 + harga).
-Kolom *Kondisi Perabotan* tidak dipakai; ditambahkan fitur *Rasio Bangunan/Tanah*, sehingga model memakai 17 fitur.
+**Data.** {data_txt}Target adalah harga (`Price`) yang dilatih pada skala log(1 + harga). Kolom *Kondisi Perabotan* tidak dipakai; ditambahkan fitur *Rasio Bangunan/Tanah* dan penanda *Daya_hilang*, sehingga model memakai 18 fitur.
+{prep_txt}
 
-**Model.** Random Forest (300 pohon, kedalaman maksimum 5; imputasi, one-hot, dan target encoding out-of-fold di dalam pipeline), XGBoost dan CatBoost
-(2000 iterasi maksimum dengan early stopping), serta ensemble rata-rata XGBoost dan CatBoost. Pembagian data: 6.465 latih, 1.617 validasi, 898 uji.
+**Model.** Random Forest (300 pohon, tanpa batas kedalaman, `min_samples_leaf=2`, `max_features=0,5`; imputasi, one-hot, dan target encoding out-of-fold di dalam pipeline),
+XGBoost (`max_depth=4`, `learning_rate=0,03`) dan CatBoost (`depth=5`, `learning_rate=0,03`), keduanya maksimum 2000 iterasi dengan early stopping, serta ensemble rata-rata XGBoost dan CatBoost. {split_txt}
 
 **Tim.** Arya Satya, Owen Christian Loa, Fransiskus Xaverius Kenneth Lou, Marchello Laurensius Karundeng. Program Studi S1 Informatika, Fakultas Teknik,
 Universitas Katolik Widya Mandala Surabaya (2026).
 
 **Keterbatasan.**
 - Estimasi bersifat indikatif dan bukan penetapan harga resmi.
-- Nilai ekstrem (harga hingga Rp85 miliar) tidak dihapus, sehingga rumah dengan karakteristik tidak lazim dapat kurang akurat.
+- Luas tanah/bangunan di luar rentang data latih dipotong ke batas rentang, dan rumah dengan karakteristik tidak lazim dapat kurang akurat.
 - Kecamatan dengan data sedikit memiliki estimasi yang kurang dapat diandalkan.
 - Model hanya mengenal karakteristik pada data; kondisi pasar terkini atau lokasi persis di dalam kecamatan tidak ikut dihitung.
 """)
@@ -639,11 +742,11 @@ def main():
         st.stop()
     kategori = kategori_form(models)
     if "Kecamatan" not in kategori:
-        st.error("Daftar kecamatan tidak dapat dibaca dari CSV maupun model (Random Forest tidak ada di models.joblib).")
+        st.error("Data tidak dapat dibaca: pastikan Data_Harga_Rumah_Surabaya.csv ada satu folder dengan Web.py.")
         st.stop()
-    tersedia = [m for m in PREDIKSI_MODEL if KUNCI_MODEL[m] in models]
+    tersedia = model_tersedia(models)
     if not tersedia:
-        st.error("models.joblib tidak berisi model XGBoost ('xgb') maupun CatBoost ('catb').")
+        st.error("models.joblib tidak berisi model apa pun ('rf', 'xgb', 'catb').")
         st.stop()
     dflt = default_detail(models)
     header(data_bersih())
@@ -657,7 +760,7 @@ def main():
     with t4:
         tab_eksplorasi()
     with t5:
-        tab_tentang()
+        tab_tentang(models)
 
 
-main()
+main()

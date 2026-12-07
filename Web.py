@@ -421,7 +421,9 @@ def tab_prediksi(models, kategori, dflt, tersedia):
     inisialisasi_form(kategori, kec_label, dflt, tersedia, ev)
 
     def opsi(c):
-        return [NA] + kategori.get(c, [])
+        # "Unfurnished" di Kondisi Properti = salah input pada data (milik kolom Kondisi Perabotan): tidak ditawarkan di dropdown
+        sembunyi = {"Kondisi Properti": {"Unfurnished"}}.get(c, set())
+        return [NA] + [k for k in kategori.get(c, []) if k not in sembunyi]
 
     kiri, kanan = st.columns([5, 6], gap="large")
     with kiri:
@@ -763,4 +765,4 @@ def main():
         tab_tentang(models)
 
 
-main()
+main()
